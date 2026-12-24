@@ -3,7 +3,7 @@
 Что умеет:
 - показывает меню: услуги, контакты, заявка на диагностику;
 - отвечает на вопросы о компьютерах с помощью ИИ (Gemini);
-- собирает заявку по шагам (имя -> устройство -> проблема -> телефон);
+- собирает заявку по шагам (имя -> устройство -> проблема -> район -> телефон);
 - сохраняет заявки в leads.csv;
 - присылает новую заявку администратору в Telegram.
 
@@ -33,7 +33,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_ID = os.getenv("ADMIN_ID", "")  # твой Telegram ID, чтобы получать заявки
+ADMIN_ID = os.getenv("ADMIN_ID", "")  
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 LEADS_FILE = Path(__file__).with_name("leads.csv")
@@ -42,7 +42,7 @@ BTN_LEAD = "Заявка на диагностику"
 BTN_SERVICES = "Услуги"
 BTN_CONTACTS = "Контакты"
 BTN_ASK = "Задать вопрос"
-
+BTN_HOURS = "График работы"
 SYSTEM_PROMPT = (
     "Ты консультант сервиса по ремонту компьютеров в Бишкеке. "
     "Отвечай на русском, просто и коротко (до 6 предложений). "
@@ -63,8 +63,11 @@ SERVICES_TEXT = (
     "Точную стоимость назовём после диагностики."
 )
 
-# TODO: замени на свои реальные контакты
+
 CONTACTS_TEXT = "Бишкек. Напишите нам здесь или оставьте заявку, мы свяжемся с вами."
+
+
+HOURS_TEXT = "Пн-Пт, 10:00 - 18:00."
 
 
 class Ask(StatesGroup):
@@ -75,6 +78,7 @@ class Lead(StatesGroup):
     name = State()
     device = State()
     problem = State()
+    district = State()
     phone = State()
 
 
@@ -87,18 +91,18 @@ def main_menu() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_LEAD)],
             [KeyboardButton(text=BTN_ASK)],
             [KeyboardButton(text=BTN_SERVICES), KeyboardButton(text=BTN_CONTACTS)],
+            [KeyboardButton(text=BTN_HOURS)],
         ],
         resize_keyboard=True,
     )
 
 
 def save_lead(data: dict, path: Path = LEADS_FILE) -> None:
-    """Дописывает заявку в CSV. Если файла нет, создаёт его с заголовком."""
     is_new = not path.exists()
     with path.open("a", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
         if is_new:
-            writer.writerow(["время", "имя", "устройство", "проблема", "телефон", "telegram"])
+            writer.writerow(["время", "имя", "устройство", "проблема", "телефон", "район","telegram"])
         writer.writerow(
             [
                 datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -106,6 +110,7 @@ def save_lead(data: dict, path: Path = LEADS_FILE) -> None:
                 data.get("device", ""),
                 data.get("problem", ""),
                 data.get("phone", ""),
+                data.get("district",""),
                 data.get("telegram", ""),
             ]
         )
@@ -117,7 +122,6 @@ def is_valid_phone(text: str) -> bool:
 
 
 async def ask_ai(question: str) -> str:
-    """Отправляет вопрос в Gemini API и возвращает текст ответа."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     payload = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
@@ -147,6 +151,11 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 async def cmd_cancel(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("Отменил. Возвращаю в меню.", reply_markup=main_menu())
+
+
+@router.message(F.text == BTN_HOURS)
+async def  show_hours(message: Message) -> None:
+    await message.answer(HOURS_TEXT)
 
 
 @router.message(F.text == BTN_SERVICES)
@@ -206,6 +215,13 @@ async def lead_device(message: Message, state: FSMContext) -> None:
 @router.message(Lead.problem, F.text)
 async def lead_problem(message: Message, state: FSMContext) -> None:
     await state.update_data(problem=message.text.strip())
+    await state.set_state(Lead.district)
+    await message.answer("В каком районе ты находишься?")
+
+
+@router.message(Lead.district, F.text)
+async def lead_district(message: Message, state: FSMContext) -> None:
+    await state.update_data(district=message.text.strip())
     await state.set_state(Lead.phone)
     await message.answer("Оставь номер телефона для связи.")
 
@@ -235,6 +251,7 @@ async def lead_phone(message: Message, state: FSMContext) -> None:
             f"Устройство: {data['device']}\n"
             f"Проблема: {data['problem']}\n"
             f"Телефон: {data['phone']}\n"
+            f"Район: {data['district']}\n"
             f"Telegram: {data['telegram']}"
         )
         try:

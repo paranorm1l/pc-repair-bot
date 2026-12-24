@@ -2,6 +2,7 @@
 
 Что умеет:
 - показывает меню: услуги, контакты, заявка на диагностику;
+- отвечает на вопросы о компьютерах с помощью ИИ (Gemini);
 - собирает заявку по шагам (имя -> устройство -> проблема -> телефон);
 - сохраняет заявки в leads.csv;
 - присылает новую заявку администратору в Telegram.
@@ -15,6 +16,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+import aiohttp
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -32,11 +34,24 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = os.getenv("ADMIN_ID", "")  # твой Telegram ID, чтобы получать заявки
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 LEADS_FILE = Path(__file__).with_name("leads.csv")
 
 BTN_LEAD = "Заявка на диагностику"
 BTN_SERVICES = "Услуги"
 BTN_CONTACTS = "Контакты"
+BTN_ASK = "Задать вопрос"
+
+SYSTEM_PROMPT = (
+    "Ты консультант сервиса по ремонту компьютеров в Бишкеке. "
+    "Отвечай на русском, просто и коротко (до 6 предложений). "
+    "Отвечай только на вопросы о компьютерах и ноутбуках. "
+    "Не называй цены и сроки и не выдумывай факты о сервисе; диагностика бесплатная. "
+    "Не советуй разбирать блок питания или аккумулятор. Если пахнет гарью, идёт дым "
+    "или вздулся аккумулятор, скажи выключить устройство, не заряжать и обратиться в сервис. "
+    "В конце, если уместно, предложи нажать «Заявка на диагностику»."
+)
 
 SERVICES_TEXT = (
     "Что мы делаем:\n"
@@ -50,6 +65,10 @@ SERVICES_TEXT = (
 
 # TODO: замени на свои реальные контакты
 CONTACTS_TEXT = "Бишкек. Напишите нам здесь или оставьте заявку, мы свяжемся с вами."
+
+
+class Ask(StatesGroup):
+    question = State()
 
 
 class Lead(StatesGroup):
@@ -66,6 +85,7 @@ def main_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_LEAD)],
+            [KeyboardButton(text=BTN_ASK)],
             [KeyboardButton(text=BTN_SERVICES), KeyboardButton(text=BTN_CONTACTS)],
         ],
         resize_keyboard=True,
@@ -94,6 +114,23 @@ def save_lead(data: dict, path: Path = LEADS_FILE) -> None:
 def is_valid_phone(text: str) -> bool:
     digits = [c for c in text if c.isdigit()]
     return 9 <= len(digits) <= 15
+
+
+async def ask_ai(question: str) -> str:
+    """Отправляет вопрос в Gemini API и возвращает текст ответа."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    payload = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{"text": question}]}],
+    }
+    timeout = aiohttp.ClientTimeout(total=40)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(url, json=payload, headers={"x-goog-api-key": GEMINI_API_KEY}) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Gemini {resp.status}: {await resp.text()}")
+            data = await resp.json()
+    parts = data["candidates"][0]["content"]["parts"]
+    return "".join(part.get("text", "") for part in parts).strip()
 
 
 @router.message(CommandStart())
@@ -129,6 +166,27 @@ async def lead_start(message: Message, state: FSMContext) -> None:
         "Как тебя зовут? (Отменить можно командой /cancel)",
         reply_markup=ReplyKeyboardRemove(),
     )
+
+
+@router.message(F.text == BTN_ASK)
+async def ask_start(message: Message, state: FSMContext) -> None:
+    await state.set_state(Ask.question)
+    await message.answer(
+        "Напиши свой вопрос о компьютере. Не указывай телефон и личные данные. "
+        "Выйти: /cancel",
+        reply_markup=main_menu(),
+    )
+
+
+@router.message(Ask.question, F.text)
+async def ask_answer(message: Message) -> None:
+    await message.bot.send_chat_action(message.chat.id, "typing")
+    try:
+        answer = await ask_ai(message.text[:1000])
+    except Exception:
+        logging.exception("Ошибка запроса к Gemini")
+        answer = "Сейчас не могу ответить. Оставь заявку на диагностику, и мы поможем."
+    await message.answer(answer[:4000] or "Не получилось ответить, попробуй переформулировать.")
 
 
 @router.message(Lead.name, F.text)

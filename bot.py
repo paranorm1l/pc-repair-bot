@@ -1,0 +1,204 @@
+"""Telegram-бот для сервиса ремонта ПК.
+
+Что умеет:
+- показывает меню: услуги, контакты, заявка на диагностику;
+- собирает заявку по шагам (имя -> устройство -> проблема -> телефон);
+- сохраняет заявки в leads.csv;
+- присылает новую заявку администратору в Telegram.
+
+Запуск: см. README.md
+"""
+import asyncio
+import csv
+import logging
+import os
+from datetime import datetime
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
+from dotenv import load_dotenv
+
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ADMIN_ID = os.getenv("ADMIN_ID", "")  # твой Telegram ID, чтобы получать заявки
+LEADS_FILE = Path(__file__).with_name("leads.csv")
+
+BTN_LEAD = "Заявка на диагностику"
+BTN_SERVICES = "Услуги"
+BTN_CONTACTS = "Контакты"
+
+SERVICES_TEXT = (
+    "Что мы делаем:\n"
+    "• Диагностика компьютеров и ноутбуков — бесплатно\n"
+    "• Чистка от пыли, замена термопасты\n"
+    "• Ремонт и замена комплектующих\n"
+    "• Сборка ПК под задачи и бюджет\n"
+    "• Подбор компьютеров, ноутбуков и комплектующих\n\n"
+    "Точную стоимость назовём после диагностики."
+)
+
+# TODO: замени на свои реальные контакты
+CONTACTS_TEXT = "Бишкек. Напишите нам здесь или оставьте заявку, мы свяжемся с вами."
+
+
+class Lead(StatesGroup):
+    name = State()
+    device = State()
+    problem = State()
+    phone = State()
+
+
+router = Router()
+
+
+def main_menu() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=BTN_LEAD)],
+            [KeyboardButton(text=BTN_SERVICES), KeyboardButton(text=BTN_CONTACTS)],
+        ],
+        resize_keyboard=True,
+    )
+
+
+def save_lead(data: dict, path: Path = LEADS_FILE) -> None:
+    """Дописывает заявку в CSV. Если файла нет, создаёт его с заголовком."""
+    is_new = not path.exists()
+    with path.open("a", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        if is_new:
+            writer.writerow(["время", "имя", "устройство", "проблема", "телефон", "telegram"])
+        writer.writerow(
+            [
+                datetime.now().strftime("%Y-%m-%d %H:%M"),
+                data.get("name", ""),
+                data.get("device", ""),
+                data.get("problem", ""),
+                data.get("phone", ""),
+                data.get("telegram", ""),
+            ]
+        )
+
+
+def is_valid_phone(text: str) -> bool:
+    digits = [c for c in text if c.isdigit()]
+    return 9 <= len(digits) <= 15
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(
+        "Привет! Я помогу с ремонтом и обслуживанием компьютера. "
+        "Выбери, что нужно:",
+        reply_markup=main_menu(),
+    )
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer("Отменил. Возвращаю в меню.", reply_markup=main_menu())
+
+
+@router.message(F.text == BTN_SERVICES)
+async def show_services(message: Message) -> None:
+    await message.answer(SERVICES_TEXT)
+
+
+@router.message(F.text == BTN_CONTACTS)
+async def show_contacts(message: Message) -> None:
+    await message.answer(CONTACTS_TEXT)
+
+
+@router.message(F.text == BTN_LEAD)
+async def lead_start(message: Message, state: FSMContext) -> None:
+    await state.set_state(Lead.name)
+    await message.answer(
+        "Как тебя зовут? (Отменить можно командой /cancel)",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+
+
+@router.message(Lead.name, F.text)
+async def lead_name(message: Message, state: FSMContext) -> None:
+    await state.update_data(name=message.text.strip())
+    await state.set_state(Lead.device)
+    await message.answer("Что за устройство? Например: ноутбук Lenovo или ПК.")
+
+
+@router.message(Lead.device, F.text)
+async def lead_device(message: Message, state: FSMContext) -> None:
+    await state.update_data(device=message.text.strip())
+    await state.set_state(Lead.problem)
+    await message.answer("Опиши проблему: что происходит и когда началось.")
+
+
+@router.message(Lead.problem, F.text)
+async def lead_problem(message: Message, state: FSMContext) -> None:
+    await state.update_data(problem=message.text.strip())
+    await state.set_state(Lead.phone)
+    await message.answer("Оставь номер телефона для связи.")
+
+
+@router.message(Lead.phone, F.text)
+async def lead_phone(message: Message, state: FSMContext) -> None:
+    if not is_valid_phone(message.text):
+        await message.answer("Не похоже на номер телефона. Попробуй ещё раз.")
+        return
+
+    user = message.from_user
+    tg = f"@{user.username}" if user and user.username else str(user.id if user else "")
+    data = await state.get_data()
+    data["phone"] = message.text.strip()
+    data["telegram"] = tg
+
+    save_lead(data)
+    await state.clear()
+    await message.answer(
+        "Спасибо! Заявка принята, скоро свяжемся.", reply_markup=main_menu()
+    )
+
+    if ADMIN_ID:
+        text = (
+            "Новая заявка\n"
+            f"Имя: {data['name']}\n"
+            f"Устройство: {data['device']}\n"
+            f"Проблема: {data['problem']}\n"
+            f"Телефон: {data['phone']}\n"
+            f"Telegram: {data['telegram']}"
+        )
+        try:
+            await message.bot.send_message(int(ADMIN_ID), text)
+        except Exception:
+            logging.exception("Не удалось отправить заявку администратору")
+
+
+@router.message(F.text)
+async def fallback(message: Message) -> None:
+    await message.answer("Выбери действие в меню ниже.", reply_markup=main_menu())
+
+
+async def main() -> None:
+    if not BOT_TOKEN:
+        raise SystemExit("Не задан BOT_TOKEN. Скопируй .env.example в .env и впиши токен.")
+    logging.basicConfig(level=logging.INFO)
+    bot = Bot(BOT_TOKEN)
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(router)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

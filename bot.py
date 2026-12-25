@@ -5,6 +5,7 @@
 - отвечает на вопросы о компьютерах с помощью ИИ (Gemini);
 - собирает заявку по шагам (имя -> устройство -> проблема -> район -> телефон);
 - сохраняет заявки в leads.csv;
+- отправляет заявки в Google Таблицу;
 - присылает новую заявку администратору в Telegram.
 
 Запуск: см. README.md
@@ -33,9 +34,11 @@ from dotenv import load_dotenv
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_ID = os.getenv("ADMIN_ID", "")  
+ADMIN_ID = os.getenv("ADMIN_ID", "")  # твой Telegram ID, чтобы получать заявки
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+SHEET_URL = os.getenv("SHEET_URL", "")  # ссылка веб-приложения Apps Script (/exec)
+SHEET_SECRET = os.getenv("SHEET_SECRET", "")
 LEADS_FILE = Path(__file__).with_name("leads.csv")
 
 BTN_LEAD = "Заявка на диагностику"
@@ -98,6 +101,7 @@ def main_menu() -> ReplyKeyboardMarkup:
 
 
 def save_lead(data: dict, path: Path = LEADS_FILE) -> None:
+    """Дописывает заявку в CSV. Если файла нет, создаёт его с заголовком."""
     is_new = not path.exists()
     with path.open("a", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
@@ -116,12 +120,24 @@ def save_lead(data: dict, path: Path = LEADS_FILE) -> None:
         )
 
 
+async def send_to_sheet(data: dict) -> None:
+    """Отправляет заявку в Google Таблицу через Apps Script."""
+    payload = {**data, "secret": SHEET_SECRET}
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(SHEET_URL, json=payload) as resp:
+            answer = (await resp.text()).strip()
+    if answer != "ok":
+        raise RuntimeError(f"Таблица не приняла заявку: {resp.status} {answer[:200]}")
+
+
 def is_valid_phone(text: str) -> bool:
     digits = [c for c in text if c.isdigit()]
     return 9 <= len(digits) <= 15
 
 
 async def ask_ai(question: str) -> str:
+    """Отправляет вопрос в Gemini API и возвращает текст ответа."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     payload = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
@@ -214,15 +230,15 @@ async def lead_device(message: Message, state: FSMContext) -> None:
 
 @router.message(Lead.problem, F.text)
 async def lead_problem(message: Message, state: FSMContext) -> None:
-    await state.update_data(problem=message.text.strip())
-    await state.set_state(Lead.district)
+    await state.update_data(problem=message.text.strip())    # записали проблему
+    await state.set_state(Lead.district)                     # теперь ждём район
     await message.answer("В каком районе ты находишься?")
 
 
 @router.message(Lead.district, F.text)
 async def lead_district(message: Message, state: FSMContext) -> None:
-    await state.update_data(district=message.text.strip())
-    await state.set_state(Lead.phone)
+    await state.update_data(district=message.text.strip())   # записали район
+    await state.set_state(Lead.phone)                        # теперь ждём телефон
     await message.answer("Оставь номер телефона для связи.")
 
 
@@ -258,6 +274,13 @@ async def lead_phone(message: Message, state: FSMContext) -> None:
             await message.bot.send_message(int(ADMIN_ID), text)
         except Exception:
             logging.exception("Не удалось отправить заявку администратору")
+
+    if SHEET_URL:
+        try:
+            await send_to_sheet(data)
+            logging.info("Заявка добавлена в Google Таблицу")
+        except Exception:
+            logging.exception("Не удалось записать заявку в таблицу")
 
 
 @router.message(F.text)
